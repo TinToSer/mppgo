@@ -55,6 +55,20 @@ type Assignment struct {
 	// TimephasedActualOvertimeWork is actual work done as overtime.
 	TimephasedActualOvertimeWork []TimephasedWork
 
+	// TimephasedActualCost is manually entered actual cost spread over time,
+	// populated when Properties.EditableActualCosts is true and the file
+	// stores explicit actual cost spans.
+	TimephasedActualCost []TimephasedCost
+
+	// TimephasedBudgetWork and TimephasedBudgetCost hold timephased budget
+	// data for budget resource assignments; TimephasedBaselineBudgetWork and
+	// TimephasedBaselineBudgetCost hold the corresponding baseline snapshots
+	// keyed 0..10.
+	TimephasedBudgetWork         []TimephasedWork
+	TimephasedBudgetCost         []TimephasedCost
+	TimephasedBaselineBudgetWork map[int][]TimephasedWork
+	TimephasedBaselineBudgetCost map[int][]TimephasedCost
+
 	GUID string
 
 	Cost          float64

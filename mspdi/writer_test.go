@@ -284,3 +284,59 @@ func TestReadRecurringException(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteEditableActualCostAndTaskTimephasedBaselineRoundTrip(t *testing.T) {
+	file := project.New()
+	file.Properties.EditableActualCosts = true
+	cal := project.NewCalendar()
+	cal.UniqueID, cal.Name = 1, "Standard"
+	for d := time.Monday; d <= time.Friday; d++ {
+		cal.SetWorkingDay(d, true)
+		cal.Hours[d] = []project.TimeRange{{Start: 8 * time.Hour, End: 16 * time.Hour}}
+	}
+	file.AddCalendar(cal)
+	file.DefaultCalendar = cal
+
+	start := time.Date(2026, 5, 4, 8, 0, 0, 0, time.UTC)
+	finish := time.Date(2026, 5, 5, 16, 0, 0, 0, time.UTC)
+	satS := time.Date(2026, 5, 9, 9, 0, 0, 0, time.UTC)
+	satE := time.Date(2026, 5, 9, 13, 0, 0, 0, time.UTC)
+
+	file.AddTask(&project.Task{
+		UniqueID: 1, ID: 1, Name: "Task", Start: start, Finish: finish,
+		Duration:               project.Duration{Amount: 2, Units: project.Days},
+		TimephasedBaselineWork: map[int][]project.TimephasedWork{1: {{Start: start, Finish: finish, Total: project.Duration{Amount: 16, Units: project.Hours}}}},
+		TimephasedBaselineCost: map[int][]project.TimephasedCost{1: {{Start: start, Finish: finish, Total: 1600}}},
+	})
+	file.AddResource(&project.Resource{UniqueID: 2, ID: 1, Name: "Dev", Type: project.WorkResource})
+	file.AddAssignment(&project.Assignment{
+		UniqueID: 3, TaskUniqueID: 1, ResourceUniqueID: 2, Units: 100, Start: start, Finish: finish,
+		Work:                 project.Duration{Amount: 16, Units: project.Hours},
+		TimephasedActualWork: []project.TimephasedWork{{Start: satS, Finish: satE, Total: project.Duration{Amount: 4, Units: project.Hours}}},
+		TimephasedActualCost: []project.TimephasedCost{{Start: start, Finish: finish, Total: 950}},
+	})
+
+	var buf bytes.Buffer
+	if err := Write(&buf, file); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := got.TaskByID(1)
+	if len(task.TimephasedBaselineWork[1]) != 1 || task.TimephasedBaselineWork[1][0].Total.Amount != 16 {
+		t.Errorf("task TimephasedBaselineWork[1] = %+v, want 16h", task.TimephasedBaselineWork[1])
+	}
+	if len(task.TimephasedBaselineCost[1]) != 1 || task.TimephasedBaselineCost[1][0].Total != 1600 {
+		t.Errorf("task TimephasedBaselineCost[1] = %+v, want 1600", task.TimephasedBaselineCost[1])
+	}
+	a := got.Assignments[0]
+	if len(a.TimephasedActualCost) != 1 || a.TimephasedActualCost[0].Total != 950 {
+		t.Errorf("assignment TimephasedActualCost = %+v, want 950", a.TimephasedActualCost)
+	}
+	// Weekend actual work span has 0 calendar working minutes, so PerHour must fall back to elapsed time (4h / 4h = 1h/h).
+	if len(a.TimephasedActualWork) != 1 || a.TimephasedActualWork[0].PerHour.Amount != 1 {
+		t.Errorf("weekend actual work PerHour = %+v, want 1h/h", a.TimephasedActualWork)
+	}
+}

@@ -3,7 +3,11 @@
 
 package project
 
-import "time"
+import (
+	"math"
+	"sort"
+	"time"
+)
 
 // TimeRange is a working period within a day, expressed as offsets from midnight.
 type TimeRange struct {
@@ -86,6 +90,74 @@ type Calendar struct {
 	// default week for a date range. Days a work week leaves as DayDefault
 	// follow the default week.
 	WorkWeeks []*WorkWeek
+
+	// combine, when non-nil, makes this calendar the working-time intersection
+	// of two calendars (see IntersectCalendars), mirroring MPXJ's CombinedCalendar.
+	combine [2]*Calendar
+}
+
+// IntersectCalendars returns a calendar whose working periods on any date are
+// the intersection of a and b — used when an assignment's task has an explicit
+// task calendar and its resource also has a resource calendar (and the task
+// does not ignore the resource calendar). If either calendar is nil, the other
+// is returned unchanged.
+func IntersectCalendars(a, b *Calendar) *Calendar {
+	if a == nil {
+		return b
+	}
+	if b == nil || a == b {
+		return a
+	}
+	return &Calendar{combine: [2]*Calendar{a, b}}
+}
+
+func intersectTimeRanges(a, b []TimeRange) []TimeRange {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out []TimeRange
+	for _, ra := range a {
+		if ra.End <= ra.Start {
+			continue
+		}
+		for _, rb := range b {
+			if rb.End <= rb.Start {
+				continue
+			}
+			s := ra.Start
+			if rb.Start > s {
+				s = rb.Start
+			}
+			e := ra.End
+			if rb.End < e {
+				e = rb.End
+			}
+			if e > s {
+				out = append(out, TimeRange{Start: s, End: e})
+			}
+		}
+	}
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Start != out[j].Start {
+				return out[i].Start < out[j].Start
+			}
+			return out[i].End < out[j].End
+		})
+		merged := out[:1]
+		for _, r := range out[1:] {
+			last := &merged[len(merged)-1]
+			if r.Start <= last.End {
+				if r.End > last.End {
+					last.End = r.End
+				}
+			} else {
+				merged = append(merged, r)
+			}
+		}
+		out = merged
+	}
+	return out
 }
 
 // WorkWeek is a weekly working pattern in force for a date range.
@@ -145,6 +217,9 @@ func (c *Calendar) resolve(day time.Weekday) *Calendar {
 // DayDefault through the parent chain. Calendar exceptions are not
 // considered; use WorkingOn for a specific date.
 func (c *Calendar) IsWorkingDay(day time.Weekday) bool {
+	if c.combine[0] != nil {
+		return len(c.HoursFor(day)) > 0
+	}
 	cal := c.resolve(day)
 	return cal != nil && cal.Days[day] == DayWorking
 }
@@ -152,6 +227,9 @@ func (c *Calendar) IsWorkingDay(day time.Weekday) bool {
 // HoursFor returns the working periods for the given weekday, resolving
 // DayDefault through the parent chain. Returns nil for a non-working day.
 func (c *Calendar) HoursFor(day time.Weekday) []TimeRange {
+	if c.combine[0] != nil {
+		return intersectTimeRanges(c.combine[0].HoursFor(day), c.combine[1].HoursFor(day))
+	}
 	cal := c.resolve(day)
 	if cal == nil || cal.Days[day] != DayWorking {
 		return nil
@@ -190,8 +268,16 @@ func (c *Calendar) workWeekFor(date time.Time) *WorkWeek {
 // WorkingOn reports whether a specific date is worked, taking calendar
 // exceptions and work weeks into account as well as the weekly pattern.
 func (c *Calendar) WorkingOn(date time.Time) bool {
+	if c.combine[0] != nil {
+		return len(c.HoursOn(date)) > 0
+	}
 	if exc := c.exceptionFor(date); exc != nil {
 		return exc.Working()
+	}
+	for p, depth := c.Parent, 0; p != nil && depth < 32; p, depth = p.Parent, depth+1 {
+		if p.combine[0] != nil {
+			return p.WorkingOn(date)
+		}
 	}
 	if w := c.workWeekFor(date); w != nil && w.Days[date.Weekday()] != DayDefault {
 		return w.Days[date.Weekday()] == DayWorking
@@ -203,8 +289,16 @@ func (c *Calendar) WorkingOn(date time.Time) bool {
 // exceptions and work weeks into account. Returns nil if the date is not
 // worked.
 func (c *Calendar) HoursOn(date time.Time) []TimeRange {
+	if c.combine[0] != nil {
+		return intersectTimeRanges(c.combine[0].HoursOn(date), c.combine[1].HoursOn(date))
+	}
 	if exc := c.exceptionFor(date); exc != nil {
 		return exc.Ranges
+	}
+	for p, depth := c.Parent, 0; p != nil && depth < 32; p, depth = p.Parent, depth+1 {
+		if p.combine[0] != nil {
+			return p.HoursOn(date)
+		}
 	}
 	if w := c.workWeekFor(date); w != nil && w.Days[date.Weekday()] != DayDefault {
 		if w.Days[date.Weekday()] != DayWorking {
@@ -300,7 +394,7 @@ func (c *Calendar) AdvanceByWork(start time.Time, minutes float64) time.Time {
 				continue
 			}
 			if remaining <= available {
-				return segStart.Add(time.Duration(remaining * float64(time.Minute)))
+				return segStart.Add(time.Duration(math.Round(remaining * float64(time.Minute))))
 			}
 			remaining -= available
 			cursor = rangeEnd
@@ -309,4 +403,68 @@ func (c *Calendar) AdvanceByWork(start time.Time, minutes float64) time.Time {
 		cursor = day
 	}
 	return cursor // gave up: return as far as the scan got
+}
+
+// PrevWorkEnd returns the latest instant at or before t that lies within (or
+// at the end of) a working period.
+func (c *Calendar) PrevWorkEnd(t time.Time) time.Time {
+	cursor := t
+	day := truncateToDay(t)
+	for i := 0; i < calendarMaxDaysScan; i++ {
+		hours := c.HoursOn(day)
+		for j := len(hours) - 1; j >= 0; j-- {
+			r := hours[j]
+			rangeStart, rangeEnd := day.Add(r.Start), day.Add(r.End)
+			if cursor.After(rangeStart) {
+				if cursor.After(rangeEnd) {
+					return rangeEnd
+				}
+				return cursor
+			}
+		}
+		day = day.AddDate(0, 0, -1)
+		cursor = day.AddDate(0, 0, 1)
+	}
+	return t
+}
+
+// RetreatByWork returns the working instant reached by stepping backward
+// minutes of working time from end — the inverse of AdvanceByWork.
+func (c *Calendar) RetreatByWork(end time.Time, minutes float64) time.Time {
+	cursor := c.PrevWorkEnd(end)
+	if minutes <= 0 {
+		return cursor
+	}
+
+	remaining := minutes
+	day := truncateToDay(cursor)
+	if cursor.Equal(day) {
+		day = day.AddDate(0, 0, -1)
+	}
+	for i := 0; i < calendarMaxDaysScan; i++ {
+		hours := c.HoursOn(day)
+		for j := len(hours) - 1; j >= 0; j-- {
+			r := hours[j]
+			rangeStart, rangeEnd := day.Add(r.Start), day.Add(r.End)
+			if !rangeStart.Before(cursor) {
+				continue
+			}
+			segEnd := rangeEnd
+			if cursor.Before(segEnd) {
+				segEnd = cursor
+			}
+			available := segEnd.Sub(rangeStart).Minutes()
+			if available <= 0 {
+				continue
+			}
+			if remaining <= available {
+				return segEnd.Add(-time.Duration(math.Round(remaining * float64(time.Minute))))
+			}
+			remaining -= available
+			cursor = rangeStart
+		}
+		day = day.AddDate(0, 0, -1)
+		cursor = day.AddDate(0, 0, 1)
+	}
+	return cursor
 }

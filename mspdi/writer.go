@@ -298,6 +298,7 @@ func writeTask(task *project.Task, level int, scale durationScale, aliases map[i
 			Start: writeDate(baseline.Start), Finish: writeDate(baseline.Finish), Duration: writeDuration(baseline.Duration, scale),
 			DurationFormat: writeDurationFormat(baseline.Duration.Units), Work: writeDuration(baseline.Work, scale), Cost: baseline.Cost, FixedCost: baseline.FixedCost})
 	}
+	result.Timephased = writeTaskTimephased(task, scale)
 	return result, nil
 }
 

@@ -5,15 +5,14 @@ package mpp
 
 import (
 	"math"
+	"sort"
 	"time"
 
 	"github.com/tintoser/mppgo/project"
 )
 
-// Var-data type keys for an assignment's timephased data. Only the planned
-// (scheduled/remaining) work, and the baseline work/cost for the primary
-// baseline plus Baseline1-10, are read — see readTimephasedPlannedWork's
-// doc comment for what is deliberately left out and why.
+// Var-data type keys for an assignment's timephased data. Sourced from MPXJ's
+// MPPAssignmentField / MPP14 field map (see NOTICE).
 const (
 	assignmentTimephasedPlannedWorkVarType         = 49
 	assignmentTimephasedActualWorkVarType          = 50
@@ -21,6 +20,9 @@ const (
 	assignmentTimephasedBaselineWorkVarType        = 52
 	assignmentTimephasedBaselineCostVarType        = 53
 	assignmentTimephasedActualIrregularWorkVarType = 87
+	assignmentTimephasedActualCostVarType          = 144
+	assignmentTimephasedBudgetWorkVarType          = 671
+	assignmentTimephasedBudgetCostVarType          = 672
 )
 
 // assignmentTimephasedBaselineVarKeys are the {work, cost} var-data type
@@ -32,27 +34,42 @@ var assignmentTimephasedBaselineVarKeys = [11][2]int{
 	{336, 337}, {345, 346}, {354, 355}, {363, 364}, {372, 373},
 }
 
+// assignmentTimephasedBaselineBudgetVarKeys are the {budgetWork, budgetCost}
+// var-data type keys for Baseline0..Baseline10's timephased budget data.
+// Sourced from MPXJ's MPPAssignmentField (see NOTICE).
+var assignmentTimephasedBaselineBudgetVarKeys = [11][2]int{
+	{675, 676},
+	{679, 680}, {683, 684}, {687, 688}, {691, 692}, {695, 696},
+	{699, 700}, {703, 704}, {707, 708}, {711, 712}, {715, 716},
+}
+
+// taskTimephasedBaselineVarKeys are the {work, cost} var-data type keys in
+// TBkndTask/Var2Data for task-level timephased baseline data (Baseline0..10).
+// MS Project stores these in the same 20-byte block encoding as assignment
+// baseline work/cost.
+var taskTimephasedBaselineVarKeys = [11][2]int{
+	{173, 174},
+	{491, 492}, {502, 503}, {513, 514}, {524, 525}, {535, 536},
+	{553, 554}, {564, 565}, {575, 576}, {586, 587}, {597, 598},
+}
+
+// baselineZeroSentinel is the magnitude below which MS Project's raw baseline
+// cumulative work (thousandths of a minute) or cost (hundredths of a currency
+// unit) double represents a zero sentinel (MS Project writes -1e-6, i.e.
+// 0xbeb0c6f7a0b5ed8d, in unset/zero baseline blocks).
+const baselineZeroSentinel = 1e-3
+
 // readTimephasedPlannedWork decodes an assignment's planned (scheduled, or
 // once work has started, remaining) work, spread across time — the day by
 // day breakdown MS Project's Task Usage/Resource Usage views show.
 //
-// This only covers the "planned" block. It deliberately does not attempt
-// the "complete" (actual) block MPXJ also reads: actual work distinguishes
-// work done inside normal working hours from work done outside it via a
-// second, "irregular ranges" data block that must be spliced into the
-// first through a fairly intricate interval-splitting algorithm, all of it
-// working entirely in raw elapsed minutes with no fixed record layout to
-// anchor bounds-checking the way every other reader in this package does.
-// The risk of a subtly wrong implementation going unnoticed was judged too
-// high for the value it adds on top of planned/baseline work, which cover
-// the common reporting cases (resource loading, EVM against baseline).
-//
 // data is the assignment's own var-data blob (a nil blob, or one too short
 // to contain a header, yields no items — a task with no duration, or with
-// no remaining work, has neither). assignmentStart/assignmentFinish are the
-// assignment's own Start/Finish fields, and calendar is the calendar to
-// resolve elapsed-time spans against (see project.File.AssignmentCalendar).
-func readTimephasedPlannedWork(calendar *project.Calendar, assignmentStart, assignmentFinish time.Time, data []byte) []project.TimephasedWork {
+// no remaining work, has neither). periodStart/periodFinish bound the
+// remaining work (typically Resume..Finish, falling back to Start..Finish),
+// and calendar is the calendar to resolve elapsed-time spans against (see
+// project.File.AssignmentCalendar).
+func readTimephasedPlannedWork(calendar *project.Calendar, periodStart, periodFinish time.Time, data []byte) []project.TimephasedWork {
 	if calendar == nil || len(data) < 24 {
 		return nil
 	}
@@ -67,15 +84,15 @@ func readTimephasedPlannedWork(calendar *project.Calendar, assignmentStart, assi
 		if totalWorkSeconds == 0 {
 			return nil
 		}
-		elapsedSeconds := round(calendar.WorkMinutesBetween(assignmentStart, assignmentFinish) * 60)
+		elapsedSeconds := round(calendar.WorkMinutesBetween(periodStart, periodFinish) * 60)
 		perHour := workPerHourMinutes(totalWorkSeconds, elapsedSeconds)
 		items = append(items, project.TimephasedWork{
-			Start:   assignmentStart,
-			Finish:  assignmentFinish,
+			Start:   periodStart,
+			Finish:  periodFinish,
 			Total:   project.Duration{Amount: totalWorkSeconds / 60, Units: project.Minutes},
 			PerHour: project.Duration{Amount: perHour, Units: project.Minutes},
 		})
-		return items
+		return removeZeroLengthWork(items)
 	}
 
 	// The regular case: a summary block (skipped) followed by blockCount
@@ -84,7 +101,7 @@ func readTimephasedPlannedWork(calendar *project.Calendar, assignmentStart, assi
 	const blockSize = 28
 	offset := 16 + blockSize
 	var previousWorkSeconds, previousElapsedSeconds float64
-	start := assignmentStart
+	start := periodStart
 
 	for count := 0; count < blockCount && offset+blockSize <= len(data); count++ {
 		cumulativeWorkSeconds := round(getDouble(data, offset) * 60 / 1000)
@@ -115,14 +132,17 @@ func readTimephasedPlannedWork(calendar *project.Calendar, assignmentStart, assi
 
 // readTimephasedBaselineWork decodes one baseline snapshot's timephased
 // work — data captured when "Set Baseline" was last run, not MS Project's
-// live/current schedule, so it is read against calendar rather than
-// recomputed from it.
+// live/current schedule, so it is read against the baseline calendar rather
+// than recomputed from the live assignment calendar.
 func readTimephasedBaselineWork(calendar *project.Calendar, data []byte) []project.TimephasedWork {
 	if calendar == nil || len(data) < 48 {
 		return nil
 	}
 
 	blockCount := getShort(data, 0)
+	if blockCount <= 2 {
+		return nil
+	}
 	start := getTimestampFromTenths(data, 44)
 	const blockSize = 20
 	offset := 48
@@ -132,7 +152,11 @@ func readTimephasedBaselineWork(calendar *project.Calendar, data []byte) []proje
 	// The first and last blocks are summaries, not data; blockCount counts
 	// every block including those two.
 	for i := 0; i < blockCount-2 && offset+blockSize <= len(data); i++ {
-		currentCumulativeWork := getDouble(data, offset) / 1000
+		raw := getDouble(data, offset)
+		if math.Abs(raw) < baselineZeroSentinel {
+			raw = 0
+		}
+		currentCumulativeWork := raw / 1000
 		workThisPeriod := currentCumulativeWork - cumulativeWork
 		end := getTimestampFromTenths(data, offset+16)
 
@@ -159,20 +183,23 @@ func readTimephasedBaselineWork(calendar *project.Calendar, data []byte) []proje
 		offset += blockSize
 	}
 
-	if cumulativeWork == 0 {
+	if math.Abs(cumulativeWork) < 1e-6 {
 		return nil
 	}
 	return removeZeroLengthWork(items)
 }
 
-// readTimephasedBaselineCost decodes one baseline snapshot's timephased
-// cost. See readTimephasedBaselineWork.
+// readTimephasedBaselineCost decodes one baseline (or editable actual/budget)
+// timephased cost blob. See readTimephasedBaselineWork.
 func readTimephasedBaselineCost(calendar *project.Calendar, data []byte) []project.TimephasedCost {
 	if calendar == nil || len(data) < 36 {
 		return nil
 	}
 
 	blockCount := getShort(data, 0)
+	if blockCount <= 2 {
+		return nil
+	}
 	start := getTimestampFromTenths(data, 32)
 	const blockSize = 20
 	offset := 36
@@ -181,8 +208,11 @@ func readTimephasedBaselineCost(calendar *project.Calendar, data []byte) []proje
 
 	for i := 0; i < blockCount-2 && offset+blockSize <= len(data); i++ {
 		end := getTimestampFromTenths(data, offset+16)
-		cumulativeCostThisEnd := getDouble(data, offset+8)
-		costThisPeriod := cumulativeCostThisEnd - cumulativeCost
+		raw := getDouble(data, offset+8)
+		if math.Abs(raw) < baselineZeroSentinel {
+			raw = 0
+		}
+		costThisPeriod := raw - cumulativeCost
 
 		var perHour float64
 		if costThisPeriod != 0 {
@@ -202,15 +232,15 @@ func readTimephasedBaselineCost(calendar *project.Calendar, data []byte) []proje
 			PerHour: perHour / 100,
 		})
 
-		cumulativeCost = cumulativeCostThisEnd
+		cumulativeCost = raw
 		start = end
 		offset += blockSize
 	}
 
-	if cumulativeCost == 0 {
+	if math.Abs(cumulativeCost) < 1e-6 {
 		return nil
 	}
-	return items
+	return removeZeroLengthCost(items)
 }
 
 // workPerHourMinutes computes minutes-of-work-per-elapsed-hour, MS
@@ -240,6 +270,19 @@ func removeZeroLengthWork(items []project.TimephasedWork) []project.TimephasedWo
 	return out
 }
 
+func removeZeroLengthCost(items []project.TimephasedCost) []project.TimephasedCost {
+	out := items[:0]
+	for _, it := range items {
+		if !it.Start.Equal(it.Finish) {
+			out = append(out, it)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // round matches Java's Math.round(double): floor(v + 0.5), which for a
 // negative tie (-2.5) rounds toward positive infinity (-2), not away from
 // zero. Timephased amounts are cumulative and effectively always
@@ -249,48 +292,39 @@ func round(v float64) float64 {
 	return math.Floor(v + 0.5)
 }
 
-// timephasedItem is a TimephasedWork under construction, held by pointer
-// so the irregular-range splicing below can adjust spans already listed.
-type timephasedItem struct {
-	start, finish time.Time
-	total         float64 // minutes
-	perHour       float64 // minutes of work per hour
-}
-
 type timeRange struct{ start, end time.Time }
 
-// timephasedSpliceLimit bounds the irregular-range splicing loop for a
-// corrupt file; real data needs a handful of iterations per block.
-const timephasedSpliceLimit = 100000
+// Bounds to guard against corrupt or fuzzed binary blobs.
+const (
+	timephasedSpliceLimit  = 100000
+	additionalHoursMaxDays = 36500 // ~100 years
+)
 
 // readTimephasedCompleteWork decodes an assignment's actual (complete)
-// work, a port of MPXJ's TimephasedDataFactory.getCompleteWork. The
-// regular block holds cumulative work and elapsed time per period, like
-// the planned block; the irregular block lists the date ranges where work
-// was actually done outside the calendar's normal flow (a split, work on a
-// non-working day), which are spliced into the regular periods.
-func readTimephasedCompleteWork(cal *project.Calendar, a *project.Assignment, regular, irregular []byte) []project.TimephasedWork {
-	if cal == nil || len(regular) <= 26 || getShort(regular, 0) == 0 {
+// work, a port of MPXJ's TimephasedDataFactory.getCompleteWork and
+// TimephasedAdditionalHoursHelper.
+//
+// Actual work is represented by two blocks: regular holds cumulative work and
+// elapsed time per period, while irregular (additional working hours) lists
+// periods where actual work occurred outside normal calendar hours (weekends,
+// holidays, after-hours). We build a temporary derived calendar adding those
+// non-working hours so elapsed-time advancement matches MS Project, then split
+// the resulting spans back against the original calendar so downstream
+// segmentation using the original calendar remains exact.
+func readTimephasedCompleteWork(originalCal *project.Calendar, a *project.Assignment, regular, irregular []byte) []project.TimephasedWork {
+	if originalCal == nil || len(regular) <= 26 || getShort(regular, 0) == 0 {
 		return nil
 	}
 
-	var ranges []timeRange
-	if irregular != nil {
-		offset := 16
-		for i := 0; i < getShort(irregular, 0) && offset+8 <= len(irregular); i++ {
-			start, _ := getTimestamp(irregular, offset)
-			end, _ := getTimestamp(irregular, offset+4)
-			ranges = append(ranges, timeRange{start, end})
-			offset += 8
-		}
-	}
+	workingCal, additionalHours := populateAdditionalWorkingHours(originalCal, irregular)
 
 	periodStart := a.Start
+	latestDate := assignmentLatestDate(a)
+
 	var totalWorkSeconds, elapsedSeconds int64
-	var list []*timephasedItem
+	var list []project.TimephasedWork
 	blockCount := getShort(regular, 0)
 	totalElapsedSeconds := roundInt(float64(getInt(regular, 24)) * 60 / 80)
-	iterations := 0
 
 	offset := 36
 	for count := 0; count < blockCount && offset+20 <= len(regular); count++ {
@@ -302,151 +336,362 @@ func readTimephasedCompleteWork(cal *project.Calendar, a *project.Assignment, re
 		workSecondsThisPeriod := workSecondsAtEnd - totalWorkSeconds
 		elapsedSecondsThisPeriod := elapsedSecondsAtEnd - elapsedSeconds
 
-		var periodEnd time.Time
-		if count+1 == blockCount && !a.ActualFinish.IsZero() {
-			periodEnd = a.ActualFinish
-		} else {
-			periodEnd = cal.AdvanceByWork(periodStart, float64(elapsedSecondsThisPeriod)/60)
+		periodEnd := workingCal.AdvanceByWork(periodStart, float64(elapsedSecondsThisPeriod)/60)
+		if !latestDate.IsZero() && periodEnd.After(latestDate) {
+			periodEnd = latestDate
 		}
 
-		item := &timephasedItem{start: periodStart, finish: periodEnd, total: float64(workSecondsThisPeriod) / 60,
-			perHour: workPerHourMinutes(float64(workSecondsThisPeriod), float64(elapsedSecondsThisPeriod))}
-		list = append(list, item)
+		perHour := workPerHourMinutes(float64(workSecondsThisPeriod), float64(elapsedSecondsThisPeriod))
+		list = append(list, project.TimephasedWork{
+			Start:   periodStart,
+			Finish:  periodEnd,
+			Total:   project.Duration{Amount: float64(workSecondsThisPeriod) / 60, Units: project.Minutes},
+			PerHour: project.Duration{Amount: perHour, Units: project.Minutes},
+		})
 
-		for item != nil && len(ranges) != 0 && iterations < timephasedSpliceLimit {
-			iterations++
-			next := ranges[0]
-			if item.start.Equal(next.start) && item.finish.Equal(next.end) {
-				ranges = ranges[1:]
-				item = nil
-				continue
-			}
-			if !item.start.After(next.start) && !item.finish.Before(next.end) {
-				item = splitTimephasedItem(cal, &list, &ranges)
-				continue
-			}
-			if !item.start.Before(next.end) {
-				itemSeconds := secondsBetween(item.start, item.finish)
-				rangeSeconds := secondsBetween(next.start, next.end)
-				ranges = ranges[1:]
-				if itemSeconds == rangeSeconds {
-					item.start, item.finish = next.start, next.end
-					item = nil
-				} else if itemSeconds > rangeSeconds {
-					list = list[:len(list)-1]
-					startItem := &timephasedItem{start: next.start, finish: next.end, perHour: item.perHour}
-					startWorkSeconds := secondsBetween(startItem.start, startItem.finish) * roundInt(startItem.perHour*60) / 3600
-					startItem.total = float64(startWorkSeconds) / 60
-					list = append(list, startItem)
-
-					remainingWorkSeconds := roundInt(item.total*60) - startWorkSeconds
-					item.start = startItem.finish
-					item.finish = startItem.finish.Add(time.Duration(secondsForWork(remainingWorkSeconds, item.perHour)) * time.Second)
-					item.total = float64(remainingWorkSeconds) / 60
-					list = append(list, item)
-
-					if len(ranges) != 0 && ranges[0].start.Equal(item.finish) {
-						seconds := secondsForWork(roundInt(item.total*60), item.perHour)
-						item.start = ranges[0].start
-						item.finish = ranges[0].start.Add(time.Duration(seconds) * time.Second)
-						ranges = ranges[1:]
-						item = nil
-					}
-				}
-				continue
-			}
-			if next.start.Before(item.finish) {
-				seconds := secondsForWork(roundInt(item.total*60), item.perHour)
-				item.start = next.start
-				item.finish = next.start.Add(time.Duration(seconds) * time.Second)
-				ranges = ranges[1:]
-			}
-			item = nil
+		if !latestDate.IsZero() && periodEnd.Equal(latestDate) {
+			break
 		}
 
 		totalWorkSeconds = workSecondsAtEnd
 		elapsedSeconds = elapsedSecondsAtEnd
-		periodStart = cal.NextWorkStart(list[len(list)-1].finish)
+		periodStart = workingCal.NextWorkStart(periodEnd)
+
+		if !latestDate.IsZero() && periodStart.After(latestDate) {
+			break
+		}
+
 		offset += 20
 	}
 
-	if n := len(list); n != 0 && list[n-1].finish.After(a.Finish) {
-		list[n-1].finish = a.Finish
+	var totalWork float64
+	for _, item := range list {
+		totalWork += item.Total.Amount
 	}
-	items := make([]project.TimephasedWork, 0, len(list))
+	if totalWork == 0 {
+		return nil
+	}
+
+	list = splitAdditionalHoursItems(originalCal, list, additionalHours)
+
+	// Drop zero-work spans falling entirely in non-working time, and empty spans.
+	filtered := list[:0]
 	for _, it := range list {
-		items = append(items, project.TimephasedWork{
-			Start: it.start, Finish: it.finish,
-			Total:   project.Duration{Amount: it.total, Units: project.Minutes},
-			PerHour: project.Duration{Amount: it.perHour, Units: project.Minutes},
+		if it.Start.Equal(it.Finish) {
+			continue
+		}
+		if it.Total.Amount == 0 && originalCal.WorkMinutesBetween(it.Start, it.Finish) == 0 {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
+}
+
+// assignmentLatestDate returns the latest instant at which actual work can
+// finish: Resume if set, else ActualFinish, else Finish (matching MPXJ's
+// TimephasedDataFactory.getAssignmentLatestDate).
+func assignmentLatestDate(a *project.Assignment) time.Time {
+	if !a.Resume.IsZero() {
+		return a.Resume
+	}
+	if !a.ActualFinish.IsZero() {
+		return a.ActualFinish
+	}
+	return a.Finish
+}
+
+// populateAdditionalWorkingHours parses the irregular-hours block, subtracts
+// hours already working in originalCal, and returns a temporary derived
+// calendar containing those additional hours as single-day exceptions together
+// with the sorted, non-overlapping non-working time ranges.
+func populateAdditionalWorkingHours(originalCal *project.Calendar, irregular []byte) (*project.Calendar, []timeRange) {
+	if len(irregular) < 16 {
+		return originalCal, nil
+	}
+	count := getShort(irregular, 0)
+	if count == 0 {
+		return originalCal, nil
+	}
+
+	var additional []timeRange
+	offset := 16
+	daysUsed := 0
+	for i := 0; i < count && offset+8 <= len(irregular) && daysUsed < additionalHoursMaxDays; i++ {
+		start, ok1 := getTimestamp(irregular, offset)
+		end, ok2 := getTimestamp(irregular, offset+4)
+		offset += 8
+		if !ok1 || !ok2 || !end.After(start) {
+			continue
+		}
+		for _, dayRange := range splitIntoDayRanges(start, end, additionalHoursMaxDays-daysUsed) {
+			daysUsed++
+			day := time.Date(dayRange.start.Year(), dayRange.start.Month(), dayRange.start.Day(), 0, 0, 0, 0, dayRange.start.Location())
+			additional = append(additional, subtractCalendarHours(originalCal.HoursOn(day), day, dayRange)...)
+		}
+	}
+
+	if len(additional) == 0 {
+		return originalCal, nil
+	}
+
+	sort.Slice(additional, func(i, j int) bool {
+		if !additional[i].start.Equal(additional[j].start) {
+			return additional[i].start.Before(additional[j].start)
+		}
+		return additional[i].end.Before(additional[j].end)
+	})
+	additional = mergeSameDayTimeRanges(additional)
+
+	return buildAdditionalHoursCalendar(originalCal, additional), additional
+}
+
+// splitIntoDayRanges splits [start, end) into single-calendar-day ranges.
+func splitIntoDayRanges(start, end time.Time, maxDays int) []timeRange {
+	if !end.After(start) || maxDays <= 0 {
+		return nil
+	}
+	var out []timeRange
+	cur := start
+	for len(out) < maxDays {
+		sy, sm, sd := cur.Date()
+		ey, em, ed := end.Date()
+		if sy == ey && sm == em && sd == ed {
+			break
+		}
+		nextMidnight := time.Date(sy, sm, sd+1, 0, 0, 0, 0, cur.Location())
+		out = append(out, timeRange{start: cur, end: nextMidnight})
+		cur = nextMidnight
+	}
+	if !cur.Equal(end) && len(out) < maxDays {
+		out = append(out, timeRange{start: cur, end: end})
+	}
+	return out
+}
+
+// subtractCalendarHours returns the sub-ranges of r (within a single day)
+// that do not overlap any existing working period in existing.
+func subtractCalendarHours(existing []project.TimeRange, day time.Time, r timeRange) []timeRange {
+	rs := r.start.Sub(day)
+	re := r.end.Sub(day)
+	if re <= rs {
+		return nil
+	}
+	if len(existing) == 0 {
+		return []timeRange{r}
+	}
+
+	sorted := append([]project.TimeRange(nil), existing...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Start != sorted[j].Start {
+			return sorted[i].Start < sorted[j].Start
+		}
+		return sorted[i].End < sorted[j].End
+	})
+
+	var out []timeRange
+	for _, ex := range sorted {
+		if ex.End <= ex.Start {
+			continue
+		}
+		if ex.End <= rs {
+			continue
+		}
+		if ex.Start >= re {
+			break
+		}
+		if rs < ex.Start {
+			out = append(out, timeRange{start: day.Add(rs), end: day.Add(ex.Start)})
+		}
+		if ex.End >= re {
+			rs = re
+			break
+		}
+		rs = ex.End
+	}
+	if rs < re {
+		out = append(out, timeRange{start: day.Add(rs), end: day.Add(re)})
+	}
+	return out
+}
+
+// mergeSameDayTimeRanges merges overlapping or contiguous single-day ranges
+// that fall on the same calendar day. Input must be sorted by start.
+func mergeSameDayTimeRanges(ranges []timeRange) []timeRange {
+	if len(ranges) < 2 {
+		return ranges
+	}
+	out := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &out[len(out)-1]
+		y1, m1, d1 := last.start.Date()
+		y2, m2, d2 := r.start.Date()
+		if y1 == y2 && m1 == m2 && d1 == d2 && !r.start.After(last.end) {
+			if r.end.After(last.end) {
+				last.end = r.end
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// buildAdditionalHoursCalendar derives a temporary child calendar from parent
+// with single-day working exceptions combining parent's hours and ranges.
+func buildAdditionalHoursCalendar(parent *project.Calendar, ranges []timeRange) *project.Calendar {
+	if len(ranges) == 0 {
+		return parent
+	}
+	cal := project.NewCalendar()
+	cal.Parent = parent
+
+	var days []time.Time
+	byDay := make(map[time.Time][]project.TimeRange)
+	for _, r := range ranges {
+		day := time.Date(r.start.Year(), r.start.Month(), r.start.Day(), 0, 0, 0, 0, r.start.Location())
+		if _, exists := byDay[day]; !exists {
+			days = append(days, day)
+		}
+		byDay[day] = append(byDay[day], project.TimeRange{Start: r.start.Sub(day), End: r.end.Sub(day)})
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i].Before(days[j]) })
+
+	for _, day := range days {
+		hours := append([]project.TimeRange(nil), parent.HoursOn(day)...)
+		hours = append(hours, byDay[day]...)
+		hours = sortAndMergeTimeRanges(hours)
+		cal.Exceptions = append(cal.Exceptions, &project.CalendarException{
+			FromDate: day,
+			ToDate:   day,
+			Ranges:   hours,
 		})
 	}
-	return removeZeroLengthWork(items)
+	return cal
 }
 
-// splitTimephasedItem splits the last listed item around the next
-// irregular range, a port of MPXJ's TimephasedDataFactory.splitItem.
-func splitTimephasedItem(cal *project.Calendar, list *[]*timephasedItem, ranges *[]timeRange) *timephasedItem {
-	item := (*list)[len(*list)-1]
-	*list = (*list)[:len(*list)-1]
-	itemSeconds := roundInt(item.total * 60)
-	perHourSeconds := roundInt(item.perHour * 60)
-	var allocated int64
-
-	r := (*ranges)[0]
-	*ranges = (*ranges)[1:]
-
-	if item.start.Before(r.start) {
-		startItem := &timephasedItem{start: item.start, finish: r.start, perHour: item.perHour}
-		total := roundInt(cal.WorkMinutesBetween(startItem.start, startItem.finish)*60) * perHourSeconds / 3600
-		if total > itemSeconds {
-			total = itemSeconds
+func sortAndMergeTimeRanges(hours []project.TimeRange) []project.TimeRange {
+	if len(hours) < 2 {
+		return hours
+	}
+	sort.Slice(hours, func(i, j int) bool {
+		if hours[i].Start != hours[j].Start {
+			return hours[i].Start < hours[j].Start
 		}
-		startItem.total = float64(total) / 60
-		allocated += total
-		*list = append(*list, startItem)
-	}
-
-	rangeSeconds := secondsBetween(r.start, r.end)
-	required := secondsForWork(itemSeconds-allocated, item.perHour)
-	finish := r.end
-	if required < rangeSeconds {
-		finish = r.start.Add(time.Duration(required) * time.Second)
-	}
-	inserted := &timephasedItem{start: r.start, finish: finish, perHour: item.perHour}
-	total := secondsBetween(r.start, finish) * perHourSeconds / 3600
-	inserted.total = float64(total) / 60
-	allocated += total
-	*list = append(*list, inserted)
-
-	if required < rangeSeconds {
-		*ranges = append([]timeRange{{finish, r.end}}, *ranges...)
-	}
-
-	if item.finish.After(finish) {
-		remaining := itemSeconds - allocated
-		if remaining == 0 {
-			return nil
+		return hours[i].End < hours[j].End
+	})
+	merged := hours[:1]
+	for _, r := range hours[1:] {
+		last := &merged[len(merged)-1]
+		if r.Start <= last.End {
+			if r.End > last.End {
+				last.End = r.End
+			}
+		} else {
+			merged = append(merged, r)
 		}
-		end := &timephasedItem{start: finish, perHour: item.perHour, total: float64(remaining) / 60}
-		end.finish = cal.AdvanceByWork(end.start, float64(secondsForWork(remaining, item.perHour))/60)
-		*list = append(*list, end)
 	}
-	return (*list)[len(*list)-1]
+	return merged
 }
 
-// secondsForWork is how long it takes to do workSeconds of work at
-// perHour minutes of work per hour, in whole seconds (0 at a zero rate).
-func secondsForWork(workSeconds int64, perHour float64) int64 {
-	perHourSeconds := roundInt(perHour * 60)
-	if perHourSeconds == 0 {
-		return 0
+// splitAdditionalHoursItems splits decoded actual work spans around
+// non-working additional-hours ranges so each resulting span lies either
+// entirely inside normal calendar hours or entirely inside a non-working
+// additional-hours range (a port of MPXJ's TimephasedAdditionalHoursHelper.splitItems).
+func splitAdditionalHoursItems(originalCal *project.Calendar, items []project.TimephasedWork, ranges []timeRange) []project.TimephasedWork {
+	if len(items) == 0 || len(ranges) == 0 {
+		return items
 	}
-	return workSeconds * 3600 / perHourSeconds
-}
+	if items[0].Start.After(ranges[len(ranges)-1].end) || items[len(items)-1].Finish.Before(ranges[0].start) {
+		return items
+	}
 
-func secondsBetween(a, b time.Time) int64 {
-	return int64(b.Sub(a) / time.Second)
+	var result []project.TimephasedWork
+	itemIdx, rangeIdx := 0, 0
+	item := items[0]
+	hasItem := true
+	r := ranges[0]
+	iterations := 0
+
+	for hasItem && rangeIdx < len(ranges) && iterations < timephasedSpliceLimit {
+		iterations++
+		if !item.Finish.After(r.start) {
+			result = append(result, item)
+			itemIdx++
+			if itemIdx < len(items) {
+				item = items[itemIdx]
+			} else {
+				hasItem = false
+			}
+			continue
+		}
+
+		if !item.Start.Before(r.end) {
+			rangeIdx++
+			if rangeIdx < len(ranges) {
+				r = ranges[rangeIdx]
+			}
+			continue
+		}
+
+		if item.Start.Before(r.start) {
+			durMin := originalCal.WorkMinutesBetween(item.Start, r.start)
+			partTotal := (durMin * item.PerHour.Amount) / 60.0
+			result = append(result, project.TimephasedWork{
+				Start:   item.Start,
+				Finish:  r.start,
+				Total:   project.Duration{Amount: partTotal, Units: project.Minutes},
+				PerHour: item.PerHour,
+			})
+			rem := item.Total.Amount - partTotal
+			if rem < 0 {
+				rem = 0
+			}
+			item.Start = r.start
+			item.Total = project.Duration{Amount: rem, Units: project.Minutes}
+			continue
+		}
+
+		if item.Finish.After(r.end) {
+			durMin := r.end.Sub(item.Start).Seconds() / 60.0
+			partTotal := (durMin * item.PerHour.Amount) / 60.0
+			result = append(result, project.TimephasedWork{
+				Start:   item.Start,
+				Finish:  r.end,
+				Total:   project.Duration{Amount: partTotal, Units: project.Minutes},
+				PerHour: item.PerHour,
+			})
+			rem := item.Total.Amount - partTotal
+			if rem < 0 {
+				rem = 0
+			}
+			item.Start = r.end
+			item.Total = project.Duration{Amount: rem, Units: project.Minutes}
+			continue
+		}
+
+		// Item falls entirely within the non-working range.
+		result = append(result, item)
+		itemIdx++
+		if itemIdx < len(items) {
+			item = items[itemIdx]
+		} else {
+			hasItem = false
+		}
+	}
+
+	if hasItem {
+		result = append(result, item)
+		itemIdx++
+	}
+	for itemIdx < len(items) {
+		result = append(result, items[itemIdx])
+		itemIdx++
+	}
+	return result
 }
 
 // roundInt is Java's Math.round(double) as an int64.

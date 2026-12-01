@@ -347,11 +347,15 @@ func readResourceBaseline(varData *Var2Data, uniqueID int, k resourceBaselineVar
 
 	if varData.Has(uniqueID, k.work) {
 		b.Work = getWork(varData.ByteArray(uniqueID, k.work), 0)
-		has = true
+		if b.Work.Amount != 0 {
+			has = true
+		}
 	}
 	if varData.Has(uniqueID, k.cost) {
 		b.Cost = getCurrency(varData.ByteArray(uniqueID, k.cost), 0)
-		has = true
+		if b.Cost != 0 {
+			has = true
+		}
 	}
 	if d, ok := varData.Timestamp(uniqueID, k.start); ok {
 		b.Start = d

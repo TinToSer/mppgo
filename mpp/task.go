@@ -455,6 +455,23 @@ func readTasks(ctx *readContext, projectDirPath string) ([]*project.Task, *proje
 				t.Baselines[n] = b
 			}
 		}
+		if ctx.baselineCal != nil {
+			for n := 0; n <= 10; n++ {
+				keys := taskTimephasedBaselineVarKeys[n]
+				if w := readTimephasedBaselineWork(ctx.baselineCal, varData.ByteArray(uniqueID, keys[0])); w != nil {
+					if t.TimephasedBaselineWork == nil {
+						t.TimephasedBaselineWork = make(map[int][]project.TimephasedWork)
+					}
+					t.TimephasedBaselineWork[n] = w
+				}
+				if c := readTimephasedBaselineCost(ctx.baselineCal, varData.ByteArray(uniqueID, keys[1])); c != nil {
+					if t.TimephasedBaselineCost == nil {
+						t.TimephasedBaselineCost = make(map[int][]project.TimephasedCost)
+					}
+					t.TimephasedBaselineCost[n] = c
+				}
+			}
+		}
 
 		var rec2 []byte
 		if fixed2Data != nil {
@@ -560,15 +577,21 @@ func readTaskBaseline(varData *Var2Data, uniqueID int, k taskBaselineVarKeys, sc
 	if varData.Has(uniqueID, k.duration) {
 		units := durationTimeUnits(varData.Short(uniqueID, k.durationUnits), defaultUnits)
 		b.Duration = scale.duration(varData.Int(uniqueID, k.duration), units)
-		has = true
+		if b.Duration.Amount != 0 {
+			has = true
+		}
 	}
 	if varData.Has(uniqueID, k.work) {
 		b.Work = getWork(varData.ByteArray(uniqueID, k.work), 0)
-		has = true
+		if b.Work.Amount != 0 {
+			has = true
+		}
 	}
 	if varData.Has(uniqueID, k.cost) {
 		b.Cost = getCurrency(varData.ByteArray(uniqueID, k.cost), 0)
-		has = true
+		if b.Cost != 0 {
+			has = true
+		}
 	}
 
 	if !has {

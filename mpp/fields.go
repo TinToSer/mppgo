@@ -127,6 +127,10 @@ type readContext struct {
 
 	// criticalSlackLimit is the project's critical slack limit in days.
 	criticalSlackLimit float64
+
+	// baselineCal is the project's baseline calendar (falling back to the
+	// default calendar), used to decode task-level timephased baselines.
+	baselineCal *project.Calendar
 }
 
 // fieldDecoder reads every field one entity class stores, guided by the

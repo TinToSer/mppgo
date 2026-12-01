@@ -157,8 +157,8 @@ func readAssignments(ctx *readContext, projectDirPath string, pf *project.File) 
 		}
 
 		uniqueID := getInt(data, offUniqueID)
-		if len(varMeta.Types(uniqueID)) == 0 {
-			continue // no var data: a phantom record left behind by a delete
+		if uniqueID < 0 {
+			continue
 		}
 
 		// An assignment must belong to a task that was read. One task is
@@ -227,27 +227,24 @@ func readAssignments(ctx *readContext, projectDirPath string, pf *project.File) 
 }
 
 // readAssignmentTimephased reads an assignment's timephased data: actual
-// (complete) and planned (remaining) work, actual overtime, and baseline
-// work and cost, matching MPXJ's ResourceAssignmentFactory. It also fills
-// in the assignment's actual start/finish and work contour, which MS
-// Project derives from the same data.
+// (complete) and planned (remaining) work, actual overtime, actual cost (when
+// EditableActualCosts is set), budget work/cost, and baseline work and cost,
+// matching MPXJ's ResourceAssignmentFactory. It also fills in the assignment's
+// actual start/finish and work contour, which MS Project derives from the
+// same data.
 func readAssignmentTimephased(ctx *readContext, pf *project.File, a *project.Assignment, task *project.Task, varData *Var2Data) {
 	cal := pf.AssignmentCalendar(a)
-	baselineCal := pf.CalendarByName(pf.Properties.BaselineCalendarName)
+	baselineCal := pf.BaselineCalendar()
 	if baselineCal == nil {
 		baselineCal = cal
 	}
 	taskHasDuration := task.Duration.Amount != 0
-
-	irregular := varData.ByteArray(a.UniqueID, assignmentTimephasedActualIrregularWorkVarType)
-	var complete []project.TimephasedWork
-	if taskHasDuration {
-		complete = readTimephasedCompleteWork(cal, a, varData.ByteArray(a.UniqueID, assignmentTimephasedActualWorkVarType), irregular)
-		a.TimephasedActualOvertimeWork = readTimephasedCompleteWork(cal, a, varData.ByteArray(a.UniqueID, assignmentTimephasedActualOvertimeWorkVarType), irregular)
-	}
+	res := pf.ResourceByID(a.ResourceUniqueID)
 
 	// MS Project stores no actual start/finish for an assignment: they
 	// follow from the task's progress and the assignment's own work.
+	// Compute ActualFinish before decoding actual timephased work so
+	// readTimephasedCompleteWork can clamp to ActualFinish when Resume is zero.
 	if !taskHasDuration {
 		if !task.ActualStart.IsZero() {
 			a.ActualStart = a.Start
@@ -255,26 +252,37 @@ func readAssignmentTimephased(ctx *readContext, pf *project.File, a *project.Ass
 		if !task.ActualFinish.IsZero() {
 			a.ActualFinish = a.Finish
 		}
-	} else {
-		if !task.ActualStart.IsZero() && a.RemainingWork.Amount == 0 && a.ResourceUniqueID != 0 {
-			a.ActualFinish = a.Finish
-		}
-		if !a.ActualFinish.IsZero() || len(complete) != 0 {
-			a.ActualStart = a.Start
-		}
+	} else if !task.ActualStart.IsZero() && a.RemainingWork.Amount == 0 && a.ResourceUniqueID != 0 {
+		a.ActualFinish = a.Finish
+	}
+
+	irregular := varData.ByteArray(a.UniqueID, assignmentTimephasedActualIrregularWorkVarType)
+	var complete []project.TimephasedWork
+	if taskHasDuration {
+		complete = readTimephasedCompleteWork(cal, a, varData.ByteArray(a.UniqueID, assignmentTimephasedActualWorkVarType), irregular)
+		a.TimephasedActualOvertimeWork = readTimephasedCompleteWork(cal, a, varData.ByteArray(a.UniqueID, assignmentTimephasedActualOvertimeWorkVarType), irregular)
+	}
+	if taskHasDuration && (!a.ActualFinish.IsZero() || len(complete) != 0) {
+		a.ActualStart = a.Start
 	}
 
 	plannedData := varData.ByteArray(a.UniqueID, assignmentTimephasedPlannedWorkVarType)
 	var planned []project.TimephasedWork
 	if taskHasDuration {
-		start := a.Start
-		if len(complete) != 0 && !a.Resume.IsZero() {
-			start = a.Resume
+		// MS Project populates Resume even for unstarted assignments; fall back
+		// to Start when Resume is unset or lies after Finish (matching MPXJ).
+		start := a.Resume
+		if start.IsZero() || (!a.Finish.IsZero() && a.Finish.Before(start)) {
+			start = a.Start
 		}
 		planned = readTimephasedPlannedWork(cal, start, a.Finish, plannedData)
 	}
-	if len(planned) == 0 && len(complete) == 0 && taskHasDuration {
-		planned = flatTimephasedWork(cal, a, pf.ResourceByID(a.ResourceUniqueID))
+	if len(planned) == 0 && taskHasDuration && a.ActualFinish.IsZero() {
+		if len(complete) == 0 && a.ActualWork.Amount == 0 {
+			planned = flatTimephasedWork(cal, a, res)
+		} else if a.RemainingWork.Amount > 0 {
+			planned = flatRemainingTimephasedWork(cal, a, res)
+		}
 	}
 	a.TimephasedWork = planned
 	if len(complete) != 0 {
@@ -283,6 +291,27 @@ func readAssignmentTimephased(ctx *readContext, pf *project.File, a *project.Ass
 
 	if a.WorkContour == "Flat" && len(plannedData) >= 30 {
 		a.WorkContour = workContourName(getShort(plannedData, 28))
+	}
+
+	if pf.Properties.EditableActualCosts {
+		a.TimephasedActualCost = readTimephasedBaselineCost(cal, varData.ByteArray(a.UniqueID, assignmentTimephasedActualCostVarType))
+	}
+
+	if res != nil && res.Budget {
+		switch res.Type {
+		case project.WorkResource:
+			bw := readTimephasedBaselineWork(cal, varData.ByteArray(a.UniqueID, assignmentTimephasedBudgetWorkVarType))
+			if len(bw) == 0 {
+				bw = defaultBudgetWork(cal, pf, a)
+			}
+			a.TimephasedBudgetWork = bw
+		case project.CostResource:
+			bc := readTimephasedBaselineCost(pf.DefaultCalendar, varData.ByteArray(a.UniqueID, assignmentTimephasedBudgetCostVarType))
+			if len(bc) == 0 {
+				bc = defaultBudgetCost(pf, a)
+			}
+			a.TimephasedBudgetCost = bc
+		}
 	}
 
 	if w := readTimephasedBaselineWork(baselineCal, varData.ByteArray(a.UniqueID, assignmentTimephasedBaselineWorkVarType)); w != nil {
@@ -306,13 +335,28 @@ func readAssignmentTimephased(ctx *readContext, pf *project.File, a *project.Ass
 			a.TimephasedBaselineCost[n] = c
 		}
 	}
+	for n := 0; n <= 10; n++ {
+		keys := assignmentTimephasedBaselineBudgetVarKeys[n]
+		if w := readTimephasedBaselineWork(baselineCal, varData.ByteArray(a.UniqueID, keys[0])); w != nil {
+			if a.TimephasedBaselineBudgetWork == nil {
+				a.TimephasedBaselineBudgetWork = make(map[int][]project.TimephasedWork)
+			}
+			a.TimephasedBaselineBudgetWork[n] = w
+		}
+		if c := readTimephasedBaselineCost(baselineCal, varData.ByteArray(a.UniqueID, keys[1])); c != nil {
+			if a.TimephasedBaselineBudgetCost == nil {
+				a.TimephasedBaselineBudgetCost = make(map[int][]project.TimephasedCost)
+			}
+			a.TimephasedBaselineBudgetCost[n] = c
+		}
+	}
 }
 
-// flatTimephasedWork is the single span MS Project implies for an
-// assignment that stores no timephased data of its own: all its work
+// flatTimephasedWork is the single span MS Project implies for an unstarted
+// assignment that stores no timephased data of its own: all its regular work
 // spread evenly from start to finish.
 func flatTimephasedWork(cal *project.Calendar, a *project.Assignment, r *project.Resource) []project.TimephasedWork {
-	totalMinutes := a.Work.Amount * 60
+	totalMinutes := a.Work.Minutes(nil)
 	if totalMinutes == 0 || cal == nil || a.Start.IsZero() || a.Finish.IsZero() {
 		return nil
 	}
@@ -322,12 +366,97 @@ func flatTimephasedWork(cal *project.Calendar, a *project.Assignment, r *project
 	} else if hours := cal.WorkMinutesBetween(a.Start, a.Finish) / 60; hours != 0 {
 		perHour = a.Units / (hours * 100)
 	}
-	totalMinutes -= a.OvertimeWork.Amount * 60
+	totalMinutes -= a.OvertimeWork.Minutes(nil)
+	if totalMinutes <= 0 {
+		return nil
+	}
 	return []project.TimephasedWork{{
 		Start:   a.Start,
 		Finish:  a.Finish,
 		Total:   project.Duration{Amount: totalMinutes, Units: project.Minutes},
 		PerHour: project.Duration{Amount: perHour, Units: project.Minutes},
+	}}
+}
+
+// flatRemainingTimephasedWork synthesizes a flat remaining-work span for a
+// partially-completed assignment that still has RemainingWork > 0 but carries
+// no stored planned/remaining timephased block.
+func flatRemainingTimephasedWork(cal *project.Calendar, a *project.Assignment, r *project.Resource) []project.TimephasedWork {
+	if cal == nil || a.Finish.IsZero() {
+		return nil
+	}
+	remOvertime := a.OvertimeWork.Minutes(nil) - a.ActualOvertimeWork.Minutes(nil)
+	if remOvertime < 0 {
+		remOvertime = 0
+	}
+	totalMinutes := a.RemainingWork.Minutes(nil) - remOvertime
+	if totalMinutes <= 0 {
+		return nil
+	}
+	start := a.Resume
+	if start.IsZero() || a.Finish.Before(start) {
+		if !a.ActualStart.IsZero() && a.ActualWork.Amount > 0 {
+			elapsed := a.ActualWork.Minutes(nil)
+			if a.Units > 0 && a.Units != 100 {
+				elapsed = elapsed * 100 / a.Units
+			}
+			start = cal.NextWorkStart(cal.AdvanceByWork(a.ActualStart, elapsed))
+		}
+		if start.IsZero() || a.Finish.Before(start) {
+			start = a.Start
+		}
+	}
+	if start.IsZero() || !a.Finish.After(start) {
+		return nil
+	}
+	var perHour float64
+	if workMin := cal.WorkMinutesBetween(start, a.Finish); workMin > 0 {
+		perHour = (totalMinutes * 60) / workMin
+	} else if r == nil || r.Type == project.WorkResource {
+		perHour = 60 * a.Units / 100
+	}
+	return []project.TimephasedWork{{
+		Start:   start,
+		Finish:  a.Finish,
+		Total:   project.Duration{Amount: totalMinutes, Units: project.Minutes},
+		PerHour: project.Duration{Amount: perHour, Units: project.Minutes},
+	}}
+}
+
+func defaultBudgetWork(cal *project.Calendar, pf *project.File, a *project.Assignment) []project.TimephasedWork {
+	bw := fieldDuration(a.Fields, "BudgetWork")
+	if bw.Amount == 0 || cal == nil || pf.Properties.StartDate.IsZero() || pf.Properties.FinishDate.IsZero() {
+		return nil
+	}
+	totalMin := bw.Minutes(pf.Properties)
+	workHours := cal.WorkMinutesBetween(pf.Properties.StartDate, pf.Properties.FinishDate) / 60
+	var perHour float64
+	if workHours > 0 {
+		perHour = totalMin / workHours
+	}
+	return []project.TimephasedWork{{
+		Start:   pf.Properties.StartDate,
+		Finish:  pf.Properties.FinishDate,
+		Total:   project.Duration{Amount: totalMin, Units: project.Minutes},
+		PerHour: project.Duration{Amount: perHour, Units: project.Minutes},
+	}}
+}
+
+func defaultBudgetCost(pf *project.File, a *project.Assignment) []project.TimephasedCost {
+	bc := fieldFloat(a.Fields, "BudgetCost")
+	if bc == 0 || pf.DefaultCalendar == nil || pf.Properties.StartDate.IsZero() || pf.Properties.FinishDate.IsZero() {
+		return nil
+	}
+	workHours := pf.DefaultCalendar.WorkMinutesBetween(pf.Properties.StartDate, pf.Properties.FinishDate) / 60
+	var perHour float64
+	if workHours > 0 {
+		perHour = bc / workHours
+	}
+	return []project.TimephasedCost{{
+		Start:   pf.Properties.StartDate,
+		Finish:  pf.Properties.FinishDate,
+		Total:   bc,
+		PerHour: perHour,
 	}}
 }
 
@@ -424,11 +553,15 @@ func readAssignmentBaseline(varData *Var2Data, uniqueID int, k assignmentBaselin
 	}
 	if varData.Has(uniqueID, k.work) {
 		b.Work = getWork(varData.ByteArray(uniqueID, k.work), 0)
-		has = true
+		if b.Work.Amount != 0 {
+			has = true
+		}
 	}
 	if varData.Has(uniqueID, k.cost) {
 		b.Cost = getCurrency(varData.ByteArray(uniqueID, k.cost), 0)
-		has = true
+		if b.Cost != 0 {
+			has = true
+		}
 	}
 
 	if !has {

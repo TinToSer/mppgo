@@ -155,6 +155,7 @@ func Read(r io.Reader) (*project.File, error) {
 		pf.AddAssignment(a)
 	}
 	readTimephased(pf, root.Assignments, scale)
+	readTaskTimephased(pf, root.Tasks, scale)
 	readAliases(pf, root.ExtendedAttributes)
 
 	return pf, nil

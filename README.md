@@ -34,7 +34,8 @@ general proprietary-format writer or a scheduling engine.
 | Custom fields | Text1-30, Start1-10, Finish1-10, Number1-20, Date1-10, Duration1-10, Cost1-10, Flag1-20 (tasks, resources, assignments), lookup-table values, resolved Outline Code1-10 paths, with aliases | Same except outline codes; enterprise definitions unsupported |
 | Resource cost rate tables (A-E) | Supported | Supported |
 | Resource availability table | Supported | Supported |
-| Timephased data | Planned, actual (incl. irregular ranges) and actual overtime work; baseline work/cost for all 11 baselines | Assignment remaining/actual/actual overtime/baseline work and baseline cost; raw records, including unknown types, retained |
+| Timephased data | Planned/remaining, actual (incl. additional non-working hours) and actual overtime work; editable actual cost; budget work/cost; baseline work/cost for all 11 baselines (assignment and task level) | Assignment remaining/actual/actual overtime/editable actual cost/baseline work and baseline cost; task baseline work/cost; raw records, including unknown types, retained |
+| S-curves & timescales | Calendar-aware timescale buckets (`CreateTimescale`, `CalendarMonths`), segmentation (`SegmentWork`, `SegmentCost`), `File.AssignmentMonthlyWork`, task/assignment timephased accessors, and `File.SCurve` (Work, Cost, and Duration weighting) | Same — operates on the format-agnostic `project.File` model |
 | Write | Same-size verified template patches for advertised non-scheduling fields | Model-based schedule export in MSPDI schema order; not a lossless source-document round trip |
 
 Not read: views, tables, filters, groups and other display settings;
@@ -102,6 +103,33 @@ for _, t := range pf.Tasks {
 
 Password-protected files return `mpp.ErrPasswordProtected`; non-MPP14 files
 return `mpp.ErrUnsupportedFormat`.
+
+### Monthly work and S-curves
+
+Timephased spans (planned/remaining, actual, baseline, and late) can be
+segmented into calendar months or any timescale granularity with consistent
+Work, Cost, or Duration weighting:
+
+```go
+// Per-calendar-month work (hours) for one assignment: planned, remaining,
+// actual, baseline (0 = primary Baseline, 1..10 = Baseline1..10), and late.
+for _, m := range pf.AssignmentMonthlyWork(pf.Assignments[0], 0) {
+    fmt.Printf("%s  plan=%.1fh  act=%.1fh  bl=%.1fh  late=%.1fh\n",
+        m.Month.Format("2006-01"), m.Planned, m.Actual, m.Baseline, m.Late)
+}
+
+// Project-wide monthly S-curve (WeightWork, WeightCost, or WeightDuration).
+curve := pf.SCurve(project.SCurveOptions{
+    Weight:   project.WeightWork,
+    Baseline: 0,
+    Units:    project.TimescaleMonths,
+})
+for _, pt := range curve {
+    fmt.Printf("%s  cumPlan=%.1f  cumAct=%.1f  cumBL=%.1f  cumLate=%.1f\n",
+        pt.Start.Format("2006-01"),
+        pt.CumulativePlanned, pt.CumulativeActual, pt.CumulativeBaseline, pt.CumulativeLate)
+}
+```
 
 An MSPDI (Project XML) file targets the same model, through the `mspdi`
 package instead:
@@ -302,16 +330,15 @@ return errors, never panic or exhaust memory.
   done" the moment any progress is recorded, so its total can be less than
   `Assignment.Work` for an in-progress assignment — that is expected, not a
   sign of a misread file.
-- **Calendar arithmetic here exists to interpret stored spans, not to
-  compute new ones.** `Calendar.WorkMinutesBetween`/`NextWorkStart`/
-  `AdvanceByWork` turn a calendar's working days/hours into the same kind of
-  minute-level arithmetic MS Project's own scheduler uses internally, but
-  this reader only calls them to reconstruct what a *stored* timephased
-  span means (its per-hour rate, where a span's end actually falls) — it
-  does not use them to schedule or reschedule anything itself. A resource's
-  calendar wins over its task's when both apply; this reader does not
-  reproduce MS Project's further step of intersecting the two when a task
-  also carries its own explicit calendar.
+- **Calendar arithmetic here exists to interpret stored spans and segment
+  curves, not to run a CPM scheduler.** `Calendar.WorkMinutesBetween`/
+  `NextWorkStart`/`AdvanceByWork`/`RetreatByWork` turn a calendar's working
+  days/hours into the same minute-level arithmetic MS Project uses internally,
+  used both to decode stored timephased spans and to bucket them across
+  timescales (`SegmentWork`, `SegmentCost`, `File.AssignmentMonthlyWork`,
+  `File.SCurve`). When a task has an explicit calendar and its work resource
+  also has a calendar (and `Task.IgnoreResourceCalendar` is false),
+  `File.AssignmentCalendar` intersects the two via `IntersectCalendars`.
 - **An MSPDI duration's display unit is guessed from its own text, not
   read from a separate field.** `<Duration>PT24H0M0S</Duration>` carries no
   unit tag of its own; MS Project (and this reader, matching it exactly)

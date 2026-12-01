@@ -135,24 +135,63 @@ func (f *File) TaskCalendar(t *Task) *Calendar {
 	return f.DefaultCalendar
 }
 
-// AssignmentCalendar resolves the calendar an assignment's own scheduling
-// is based on: the resource's calendar if it has one and is a work
-// resource, otherwise the task's effective calendar (see TaskCalendar).
-//
-// This is a simplified stand-in for MS Project's own resolution, which for
-// a task that has both an explicit calendar and a resource calendar
-// combines the two (taking their intersection) rather than picking one —
-// a case this reader does not attempt to reproduce.
-func (f *File) AssignmentCalendar(a *Assignment) *Calendar {
-	if r := f.ResourceByID(a.ResourceUniqueID); r != nil && r.Type == WorkResource {
-		if cal := f.CalendarByID(r.CalendarUniqueID); cal != nil {
-			return cal
+// BaselineCalendar returns the calendar MS Project uses to interpret
+// timephased baseline data: the calendar named by
+// Properties.BaselineCalendarName if found, otherwise DefaultCalendar.
+// Mirrors MPXJ's ProjectFile.getBaselineCalendar().
+func (f *File) BaselineCalendar() *Calendar {
+	if f.Properties != nil {
+		if c := f.CalendarByName(f.Properties.BaselineCalendarName); c != nil {
+			return c
 		}
 	}
-	if t := f.TaskByID(a.TaskUniqueID); t != nil {
-		return f.TaskCalendar(t)
-	}
 	return f.DefaultCalendar
+}
+
+// TaskAssignments returns all resource assignments belonging to the task with
+// the given unique ID, in file order.
+func (f *File) TaskAssignments(taskUniqueID int) []*Assignment {
+	var result []*Assignment
+	for _, a := range f.Assignments {
+		if a.TaskUniqueID == taskUniqueID {
+			result = append(result, a)
+		}
+	}
+	return result
+}
+
+// AssignmentCalendar resolves the effective calendar an assignment's scheduling
+// is based on, mirroring MPXJ's ResourceAssignment.getEffectiveCalendar():
+//   - If the task has an explicit calendar and the resource (when it is a work
+//     resource and the task does not set IgnoreResourceCalendar) also has a
+//     calendar, their working periods are intersected via IntersectCalendars.
+//   - If only one of the two is set, that calendar is used.
+//   - Otherwise the task's effective calendar (or DefaultCalendar) is used.
+func (f *File) AssignmentCalendar(a *Assignment) *Calendar {
+	t := f.TaskByID(a.TaskUniqueID)
+	var explicitTaskCal *Calendar
+	if t != nil && t.CalendarUniqueID != 0 {
+		explicitTaskCal = f.CalendarByID(t.CalendarUniqueID)
+	}
+	var resCal *Calendar
+	if r := f.ResourceByID(a.ResourceUniqueID); r != nil && r.Type == WorkResource {
+		if t == nil || !t.IgnoreResourceCalendar {
+			resCal = f.CalendarByID(r.CalendarUniqueID)
+		}
+	}
+	if explicitTaskCal == nil {
+		if resCal != nil {
+			return resCal
+		}
+		if t != nil {
+			return f.TaskCalendar(t)
+		}
+		return f.DefaultCalendar
+	}
+	if resCal == nil {
+		return explicitTaskCal
+	}
+	return IntersectCalendars(explicitTaskCal, resCal)
 }
 
 // BaseCalendars returns the calendars that are not derived from another —

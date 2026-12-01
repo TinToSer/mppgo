@@ -103,6 +103,14 @@ type Task struct {
 	Baseline  *Baseline
 	Baselines map[int]*Baseline
 
+	// TimephasedBaselineWork and TimephasedBaselineCost hold task-level
+	// timephased baseline spans stored directly on the task (key 0 = primary
+	// baseline, 1-10 = Baseline1..Baseline10). MS Project writes these when a
+	// baseline is saved even if assignments do not carry separate baseline
+	// timephased records.
+	TimephasedBaselineWork map[int][]TimephasedWork
+	TimephasedBaselineCost map[int][]TimephasedCost
+
 	// Predecessors are the dependencies this task waits on; Successors are
 	// the dependencies that wait on it. Both point at the same Relation
 	// values held in File.Relations, so a relation is never duplicated.

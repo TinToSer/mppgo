@@ -93,6 +93,7 @@ type xmlTask struct {
 	PredecessorLink         []xmlPredecessorLink   `xml:"PredecessorLink"`
 	ExtendedAttribute       []xmlExtendedAttribute `xml:"ExtendedAttribute"`
 	Baseline                []xmlTaskBaseline      `xml:"Baseline"`
+	Timephased              []xmlTimephasedData    `xml:"TimephasedData"`
 }
 
 type xmlPredecessorLink struct {

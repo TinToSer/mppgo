@@ -182,6 +182,7 @@ func Read(r io.ReaderAt) (*project.File, error) {
 	if cal := pf.CalendarByName(pf.Properties.DefaultCalendarName); cal != nil {
 		pf.DefaultCalendar = cal
 	}
+	ctx.baselineCal = pf.BaselineCalendar()
 
 	ctx.aliases = readCustomFieldAliases(src, projectDirPath)
 	pf.CustomFieldAliases = map[int]string(ctx.aliases)

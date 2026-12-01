@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+### 2026-12-01 (timephased accuracy and S-curve helpers)
+
+#### Added
+
+- **Timescale and segmentation engine (`project/timescale.go`,
+  `project/segment.go`)**: `DateRange`, `TimescaleUnits`, `CreateTimescale`,
+  `CreateTimescaleCount`, `CalendarMonths`, `File.ProjectDateRange`,
+  `File.ProjectMonths`, `SegmentWork`, `SegmentCost`, `AddDurations`, and
+  `AddFloats` (mirroring MPXJ's `TimescaleHelper` and `TimephasedUtility`).
+- **S-curve and per-month helpers (`project/scurve.go`)**:
+  `File.AssignmentMonthlyWork`, `File.AssignmentMonthlyWorkInRange`,
+  `File.SCurve` (supporting consistent `WeightWork`, `WeightCost`, and
+  `WeightDuration` weighting plus `TaskFilter` and custom timescales), and
+  assignment/task period-by-period accessors for actual, remaining, total
+  planned, baseline (0–10), and late work, cost, and duration — with automatic
+  calendar-aware flat fallbacks when raw timephased spans are omitted.
+- **Task-level timephased baselines**: `Task.TimephasedBaselineWork` and
+  `Task.TimephasedBaselineCost` (keys 0–10) decoded from MPP (`TBkndTask`
+  var-data keys 173/174 and 491/492..597/598) and MSPDI XML, and exported to
+  Project XML.
+- **Editable actual cost and budget timephased data**:
+  `Assignment.TimephasedActualCost` (when `EditableActualCosts` is enabled,
+  MPP key 144 and MSPDI Type 6), plus `Assignment.TimephasedBudgetWork`,
+  `TimephasedBudgetCost`, `TimephasedBaselineBudgetWork`, and
+  `TimephasedBaselineBudgetCost` (MPP keys 671/672 and 675..716).
+- **Duration and calendar helpers**: `Duration.Convert`, `Duration.Hours`,
+  `Duration.Minutes`, `Calendar.PrevWorkEnd`, `Calendar.RetreatByWork`,
+  `IntersectCalendars`, `File.BaselineCalendar`, and `File.TaskAssignments`.
+
+#### Fixed
+
+- **Phantom empty baselines**: cleared or unset baseline slots (N/A dates and
+  zero work/cost/duration placeholders MS Project writes in `Var2Data`) now
+  read as `nil` instead of populating bogus all-zero `Baseline`/`Baselines[n]`
+  entries on tasks, resources, and assignments.
+- **Actual timephased work with irregular hours**: replaced the old
+  interval-splicing logic in `mpp/timephased.go` with MPXJ's
+  `TimephasedAdditionalHoursHelper` approach (temporary extended calendar +
+  clean splitting + pruning of zero-work non-working spans + clamping to
+  `Resume`/`ActualFinish`/`Finish`), and fixed `ActualFinish` being computed
+  after `readTimephasedCompleteWork`.
+- **Remaining timephased work**: use `Resume` (falling back to `Start` when
+  unset or after `Finish`) for planned/remaining work, synthesize a flat
+  remaining span for partially-completed assignments when `RemainingWork > 0`
+  and no planned blob is stored, and stop dropping valid MPP14 assignments
+  that carry no `VarMeta` entries.
+- **Baseline zero sentinel**: ignore MS Project's `-1e-6`
+  (`0xbeb0c6f7a0b5ed8d`) zero-sentinel doubles in baseline work/cost blocks.
+- **Assignment effective calendar**: `File.AssignmentCalendar` now honours
+  `Task.IgnoreResourceCalendar` and intersects explicit task and resource
+  calendars when both apply.
+- **MSPDI timephased baseline and non-working rates**: baseline spans use
+  `File.BaselineCalendar()` and non-working actual spans fall back to elapsed
+  time when computing `PerHour`.
+
 ### 2026-10-07 (complete field coverage)
 
 #### Added

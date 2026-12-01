@@ -21,10 +21,15 @@ and parts of this library follow it closely:
     (MPPTaskField, MPPResourceField, MPPAssignmentField and the data types
     in TaskField, ResourceField and AssignmentField): field indexes, names
     and data types.
-  - The decoding of actual (complete) timephased work, including the
-    splicing of irregular work ranges (mpp/timephased.go), is a Go
-    translation of MPXJ's TimephasedDataFactory.getCompleteWork and
-    splitItem.
+  - The decoding of actual (complete) timephased work, including additional
+    working hours outside normal calendar time (`mpp/timephased.go`), is a Go
+    translation of MPXJ's `TimephasedDataFactory.getCompleteWork` and
+    `TimephasedAdditionalHoursHelper`.
+  - Timescale generation (`project/timescale.go`), calendar-aware timephased
+    segmentation (`project/segment.go`), and assignment/task timephased work
+    and cost calculations (`project/scurve.go`) follow MPXJ's
+    `TimescaleHelper`, `TimephasedUtility`, `ResourceAssignment`, and `Task`
+    implementations.
   - Field-map decoding, lookup-table values, recurring calendar exceptions,
     work weeks, recurring tasks, hyperlinks, bit-flag positions and the
     project property keys follow the corresponding MPXJ readers.
